@@ -922,6 +922,22 @@ match stage:
                 file.write("4")
             print('Stage 3 complete!')
         if stage_resume < 5:
+            if fast_output_file.exists() and src_file.exists():
+                fast_bytes = fast_output_file.stat().st_size
+                src_bytes = src_file.stat().st_size
+                if fast_bytes > src_bytes:
+                    crf_increased_enough = False
+                    fast_metrics_file = tmp_dir / "fast_metrics.txt"
+                    if isinstance(quality, (int, float)) and fast_metrics_file.exists():
+                        parts = fast_metrics_file.read_text(encoding="utf-8").strip().split(",")
+                        if len(parts) >= 4 and parts[3].strip():
+                            crf_increased_enough = float(parts[3].strip()) > (float(quality) + 2.0)
+                    if not crf_increased_enough:
+                        console.print(
+                            f"[red]Early abort: fast pass ({fast_bytes / 1048576:.1f} MB) exceeds source "
+                            f"({src_bytes / 1048576:.1f} MB) without sufficient CRF increase. Skipping final pass.[/red]"
+                        )
+                        raise SystemExit(2)
             final_pass()
             shutil.move(tmp_final_output_file, final_output_file)
             with open(stage_file, "w") as file:
