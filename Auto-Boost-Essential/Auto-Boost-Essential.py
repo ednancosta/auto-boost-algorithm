@@ -83,6 +83,14 @@ parser.add_argument(
 )
 parser.add_argument("--target-ssimu2", type=float, default=None, help="Target final average SSIMULACRA2 score (auto-adjusts base CRF from fast pass)")
 parser.add_argument("--target-ssimu2-p15", type=float, default=None, help="Minimum 15th percentile SSIMULACRA2 floor (default: target-ssimu2 - 4.5)")
+parser.add_argument(
+    "--cvvdp",
+    nargs="?",
+    const="standard_hdr_pq",
+    default=None,
+    help="Use Vship CVVDP instead of SSIMU2/XPSNR (optional display model, default: standard_hdr_pq)"
+)
+parser.add_argument("--target-cvvdp", type=float, default=None, help="Target CVVDP JOD score (auto-adjusts base CRF from fast pass)")
 parser.add_argument("--verbose", action='store_true', help = "Enable more verbosity | Default: not active")
 parser.add_argument("-r", "--resume", action='store_true', help = "Resume the process from the last (un)completed stage | Default: not active")
 parser.add_argument("-nb", "--no-boosting", action='store_true', help = "Runs the script without boosting (final encode only) | Default: not active")
@@ -109,6 +117,7 @@ fast_output_file = tmp_dir / f"{src_file.stem}_fastpass.ivf"
 tmp_final_output_file = tmp_dir / f"{src_file.stem}.ivf"
 final_output_file = output_dir / f"{src_file.stem}.ivf"
 ssimu2_log_file = tmp_dir / f"{src_file.stem}_ssimu2.log"
+cvvdp_log_file = tmp_dir / f"{src_file.stem}_cvvdp.log"
 xpsnr_log_file = tmp_dir / f"{src_file.stem}_xpsnr.log"
 zones_file = tmp_dir / f"{src_file.stem}_zones.cfg"
 stage_file = tmp_dir / f"{src_file.stem}_stage.txt"
@@ -126,6 +135,10 @@ target_ssimu2 = args.target_ssimu2
 target_ssimu2_p15 = args.target_ssimu2_p15
 if target_ssimu2 is not None and ssimu2 == "":
     ssimu2 = "auto"
+cvvdp_model = args.cvvdp
+target_cvvdp = args.target_cvvdp
+if target_cvvdp is not None and cvvdp_model is None:
+    cvvdp_model = "standard_hdr_pq"
 verbose = args.verbose
 resume = args.resume
 no_boosting = args.no_boosting
@@ -510,7 +523,7 @@ def final_pass() -> None:
     """
     effective_quality = quality
     fast_metrics_file = tmp_dir / "fast_metrics.txt"
-    if target_ssimu2 is not None and fast_metrics_file.exists():
+    if (target_ssimu2 is not None or target_cvvdp is not None) and fast_metrics_file.exists():
         parts = fast_metrics_file.read_text(encoding="utf-8").strip().split(",")
         if len(parts) >= 4 and parts[3].strip():
             effective_quality = float(parts[3].strip())
@@ -606,7 +619,12 @@ def calculate_metric(allow_retry: bool = False) -> bool:
 
     global ssimu2
     use_vship = False
-    if ssimu2 == "":
+    if cvvdp_model:
+        if not hasattr(core, "vship") or not hasattr(core.vship, "CVVDP"):
+            console.print("[red]Vship CVVDP not found. Check your installation.")
+            raise SystemExit(1)
+        use_vship = True
+    elif ssimu2 == "":
         try:
             result = core.vszip.XPSNR(cut_source_clip, cut_encoded_clip, temporal=False, verbose=False)
         except:
@@ -646,6 +664,9 @@ def calculate_metric(allow_retry: bool = False) -> bool:
     def get_ssimu2props(n: int, f: vs.VideoFrame) -> None:
         score_list[n] = float(f.props.get('_SSIMULACRA2')) if ssimu2 == "gpu" else float(f.props.get('SSIMULACRA2'))
 
+    def get_cvvdpprops(n: int, f: vs.VideoFrame) -> None:
+        score_list[n] = float(f.props.get('_CVVDP'))
+
     def _run_metric_render(clip_node) -> None:
         with Progress(
                 SpinnerColumn(),
@@ -658,36 +679,61 @@ def calculate_metric(allow_retry: bool = False) -> bool:
                 console=console
             ) as progress:
 
-            task = progress.add_task("[green]Calculating XPSNR scores" if ssimu2 == "" else "[green]Calculating SSIMULACRA2 scores", total=cut_source_clip.num_frames*skip)
+            metric_desc = (
+                "Calculating CVVDP scores" if cvvdp_model
+                else ("Calculating XPSNR scores" if ssimu2 == "" else "Calculating SSIMULACRA2 scores")
+            )
+            task = progress.add_task(f"[green]{metric_desc}", total=cut_source_clip.num_frames*skip)
 
             def progress_func(n: int, num_frames: int) -> None:
                 progress.update(task, advance=skip)
 
+            cb_func = get_cvvdpprops if cvvdp_model else (get_xpsnrprops if ssimu2 == "" else get_ssimu2props)
             clip_async_render(
                 clip_node,
                 outfile=None,
                 progress=progress_func,
-                callback=get_xpsnrprops if ssimu2 == "" else get_ssimu2props
+                callback=cb_func
             )
 
-            progress.update(task, description="[cyan]Calculated XPSNR scores " if ssimu2 == "" else "[cyan]Calculated SSIMULACRA2 scores ", completed=cut_source_clip.num_frames*skip)
+            done_desc = (
+                "Calculated CVVDP scores " if cvvdp_model
+                else ("Calculated XPSNR scores " if ssimu2 == "" else "Calculated SSIMULACRA2 scores ")
+            )
+            progress.update(task, description=f"[cyan]{done_desc}", completed=cut_source_clip.num_frames*skip)
 
     if use_vship:
         with _gpu_mutex():
-            for num_streams in (2, 1):
-                try:
-                    result = core.vship.SSIMULACRA2(cut_source_clip, cut_encoded_clip, numStream=num_streams)
-                    score_list = [None] * result.num_frames
-                    _run_metric_render(result)
-                    break
-                except Exception as exc:
-                    if num_streams == 2:
-                        console.print(f"[yellow]Vship GPU falhou ({exc}); liberando VRAM do OCR e tentando com numStream=1...[/yellow]")
-                        _unload_ocr_vram()
-                        gc.collect()
-                        continue
-                    console.print(f"[red]Vship GPU falhou definitivamente: {exc}")
-                    raise SystemExit(1)
+            if cvvdp_model:
+                for attempt in (1, 2):
+                    try:
+                        result = core.vship.CVVDP(cut_source_clip, cut_encoded_clip, model_name=cvvdp_model, disableTemporal=1)
+                        score_list = [None] * result.num_frames
+                        _run_metric_render(result)
+                        break
+                    except Exception as exc:
+                        if attempt == 1:
+                            console.print(f"[yellow]Vship CVVDP falhou ({exc}); liberando VRAM do OCR e tentando novamente...[/yellow]")
+                            _unload_ocr_vram()
+                            gc.collect()
+                            continue
+                        console.print(f"[red]Vship CVVDP falhou definitivamente: {exc}")
+                        raise SystemExit(1)
+            else:
+                for num_streams in (2, 1):
+                    try:
+                        result = core.vship.SSIMULACRA2(cut_source_clip, cut_encoded_clip, numStream=num_streams)
+                        score_list = [None] * result.num_frames
+                        _run_metric_render(result)
+                        break
+                    except Exception as exc:
+                        if num_streams == 2:
+                            console.print(f"[yellow]Vship GPU falhou ({exc}); liberando VRAM do OCR e tentando com numStream=1...[/yellow]")
+                            _unload_ocr_vram()
+                            gc.collect()
+                            continue
+                        console.print(f"[red]Vship GPU falhou definitivamente: {exc}")
+                        raise SystemExit(1)
     else:
         score_list = [[None] * cut_source_clip.num_frames for _ in range(3)] if ssimu2 == "" else [None] * result.num_frames
         _run_metric_render(result)
@@ -698,7 +744,13 @@ def calculate_metric(allow_retry: bool = False) -> bool:
         gc.collect()
 
     skip_offset = 0
-    if ssimu2 == "":
+    if cvvdp_model:
+        with open(cvvdp_log_file, "w") as file:
+            for index, score in enumerate(score_list):
+                for i in range(skip):
+                    file.write(f"{index+skip_offset+i}: {score}\n")
+                skip_offset += skip - 1
+    elif ssimu2 == "":
         with open(xpsnr_log_file, "w") as file:
             for index in range(len(score_list[0])):
                 for i in range(skip):
@@ -744,6 +796,36 @@ def compute_target_crf(
     new_crf = max(8.0, min(55.0, base_crf + crf_shift))
     return new_crf, crf_shift, p15_floor
 
+def compute_target_cvvdp(
+    base_crf: float,
+    metric_average: float,
+    metric_percentile_15: float,
+    target_cvvdp: float,
+) -> tuple[float, float, float]:
+    p15_floor = target_cvvdp - 0.35
+    effective_delta = min(metric_average - target_cvvdp, metric_percentile_15 - p15_floor)
+    slope = 18.0 if effective_delta < 0 else 15.0
+    crf_shift = max(-6.0, min(8.0, round((effective_delta * slope) * 4) / 4))
+    new_crf = max(8.0, min(55.0, base_crf + crf_shift))
+    return new_crf, crf_shift, p15_floor
+
+MAX_PROJECTED_VIDEO_RATIO = 0.85
+
+def should_early_abort(
+    fast_bytes: int,
+    src_bytes: int,
+    base_crf: float | str,
+    effective_crf: float | None,
+    max_ratio: float = MAX_PROJECTED_VIDEO_RATIO,
+) -> tuple[bool, float]:
+    if src_bytes <= 0:
+        return False, float(fast_bytes)
+    if isinstance(base_crf, (int, float)) and effective_crf is not None:
+        projected = fast_bytes * (1.12 ** (float(base_crf) - float(effective_crf)))
+    else:
+        projected = float(fast_bytes)
+    return (projected > src_bytes * max_ratio), projected
+
 def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
     """
     Retrieves SSIMULACRA2 or XPSNR scores, runs metrics aggregation and make CRF adjustement decisions.
@@ -760,14 +842,18 @@ def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
     """
     metric_scores: list[int] = []
 
-    if not xpsnr_log_file.exists() and ssimu2 == "":
+    if cvvdp_model:
+        if not cvvdp_log_file.exists():
+            console.print("[red]Cannot find the metrics file. Did you run the previous stages?")
+            raise SystemExit(1)
+    elif not xpsnr_log_file.exists() and ssimu2 == "":
         console.print("[red]Cannot find the metrics file. Did you run the previous stages?")
         raise SystemExit(1)
     elif not ssimu2_log_file.exists() and ssimu2 != "":
         console.print("[red]Cannot find the metrics file. Did you run the previous stages?")
         raise SystemExit(1)
 
-    if ssimu2 == "":
+    if ssimu2 == "" and not cvvdp_model:
         with open(xpsnr_log_file, "r") as file:
             for line in file:
                 match = re.search(r"([0-9]+): ([0-9]+\.[0-9]+) ([0-9]+\.[0-9]+) ([0-9]+\.[0-9]+)", line)
@@ -788,9 +874,10 @@ def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
                     console.print("[red]Unexpected error with metric log file.\nTry re-running stage 2. Exiting.")
                     raise SystemExit(1)
     else:
-        with open(ssimu2_log_file, "r") as file:
+        active_log_file = cvvdp_log_file if cvvdp_model else ssimu2_log_file
+        with open(active_log_file, "r") as file:
             for line in file:
-                match = re.search(r"([0-9]+): (-?[0-9]+\.[0-9]+)", line)
+                match = re.search(r"([0-9]+): (-?[0-9]+(?:\.[0-9]+)?)", line)
                 if match:
                     score = float(match.group(2))
                     metric_scores.append(score)
@@ -819,7 +906,7 @@ def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
 
     if verbose:
         index_min = min(range(len(metric_scores)), key=metric_scores.__getitem__)
-        metric = "XPSNR" if ssimu2 == "" else "SSIMULACRA2"
+        metric = "CVVDP" if cvvdp_model else ("XPSNR" if ssimu2 == "" else "SSIMULACRA2")
         console.print(f'{metric}:\n'
                       f'Mean score: {metric_average:.4f}\n'
                       f'15th percentile: {metric_percentile_15:.4f}\n'
@@ -835,7 +922,17 @@ def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
         case _:
             crf = quality
 
-    if target_ssimu2 is not None and ssimu2 != "":
+    if cvvdp_model and target_cvvdp is not None:
+        orig_crf = crf
+        crf, crf_shift, p15_floor = compute_target_cvvdp(
+            orig_crf, metric_average, metric_percentile_15, target_cvvdp
+        )
+        console.print(
+            f"[cyan]Target CVVDP {target_cvvdp:.2f} (p15>={p15_floor:.2f}): "
+            f"fast avg={metric_average:.3f} p15={metric_percentile_15:.3f} -> "
+            f"base CRF {orig_crf:g} -> {crf:g} ({crf_shift:+.2f})[/cyan]"
+        )
+    elif target_ssimu2 is not None and ssimu2 != "":
         orig_crf = crf
         crf, crf_shift, p15_floor = compute_target_crf(
             orig_crf, metric_average, metric_percentile_15, target_ssimu2, target_ssimu2_p15
@@ -854,7 +951,7 @@ def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
         for index in range(len(ranges)):
             
             # Calculate CRF adjustment using aggressive or normal multiplier
-            multiplier = 40 if aggressive else 20
+            multiplier = (70 if aggressive else 35) if cvvdp_model else (40 if aggressive else 20)
             adjustment = ceil((1.0 - (metric_percentile_15_total[index] / metric_average)) * multiplier * 4) / 4
             new_crf = crf - adjustment
 
@@ -925,19 +1022,20 @@ match stage:
             if fast_output_file.exists() and src_file.exists():
                 fast_bytes = fast_output_file.stat().st_size
                 src_bytes = src_file.stat().st_size
-                if fast_bytes > src_bytes:
-                    crf_increased_enough = False
-                    fast_metrics_file = tmp_dir / "fast_metrics.txt"
-                    if isinstance(quality, (int, float)) and fast_metrics_file.exists():
-                        parts = fast_metrics_file.read_text(encoding="utf-8").strip().split(",")
-                        if len(parts) >= 4 and parts[3].strip():
-                            crf_increased_enough = float(parts[3].strip()) > (float(quality) + 2.0)
-                    if not crf_increased_enough:
-                        console.print(
-                            f"[red]Early abort: fast pass ({fast_bytes / 1048576:.1f} MB) exceeds source "
-                            f"({src_bytes / 1048576:.1f} MB) without sufficient CRF increase. Skipping final pass.[/red]"
-                        )
-                        raise SystemExit(2)
+                effective_crf = None
+                fast_metrics_file = tmp_dir / "fast_metrics.txt"
+                if fast_metrics_file.exists():
+                    parts = fast_metrics_file.read_text(encoding="utf-8").strip().split(",")
+                    if len(parts) >= 4 and parts[3].strip():
+                        effective_crf = float(parts[3].strip())
+                abort, projected_bytes = should_early_abort(fast_bytes, src_bytes, quality, effective_crf)
+                if abort:
+                    console.print(
+                        f"[red]Early abort: fast pass ({fast_bytes / 1048576:.1f} MB) projects to "
+                        f"{projected_bytes / 1048576:.1f} MB ({projected_bytes / src_bytes * 100:.1f}% of "
+                        f"{src_bytes / 1048576:.1f} MB source). Skipping final pass.[/red]"
+                    )
+                    raise SystemExit(2)
             final_pass()
             shutil.move(tmp_final_output_file, final_output_file)
             with open(stage_file, "w") as file:
